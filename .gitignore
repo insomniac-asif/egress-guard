@@ -1,0 +1,57 @@
+# --- Byte-compiled / cache ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# --- Packaging / build ---
+build/
+dist/
+sdist/
+wheels/
+*.egg-info/
+*.egg
+.eggs/
+MANIFEST
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# --- Test / lint / type caches ---
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# --- Editors / OS ---
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# --- egress-guard runtime state ---
+# The audit log is hash-only (sha256 + length, never payload content), so committing
+# it would not leak content — but it is per-machine runtime state, it grows without
+# bound, and it has no place in the repo. Default location is
+# $XDG_STATE_HOME/egress-guard/egress_audit.jsonl; these patterns cover the case where
+# EGRESS_GUARD_AUDIT_PATH points somewhere inside a checkout.
+egress_audit.jsonl
+*egress_audit*.jsonl
+/data/
+.egress-guard/
+
+# --- Local configuration (may name your own fleet nodes / identity terms) ---
+egress_guard.local.toml
+.env
+.env.*

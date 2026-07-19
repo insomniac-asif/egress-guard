@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "egress-guard"
+version = "0.1.0"
+description = "A policy gateway that decides whether an outbound payload may reach a hosted LLM or search provider. Stdlib only, fail-closed."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "insomniac-asif" }]
+keywords = ["llm", "privacy", "egress", "security", "agents", "data-loss-prevention"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
+
+# Runtime dependencies: NONE, deliberately. The whole package is stdlib-only
+# (hashlib, ipaddress, json, os, time, ast, dataclasses, enum, typing). A tool whose
+# job is to stop data leaving the machine should not pull in a network stack to do it.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+# AST guard for un-gated egress inside background loops / cron workers.
+egress-guard-scan = "egress_guard.background_scan:main"
+
+# [project.urls]
+# Homepage = "https://github.com/<YOUR-GITHUB-USERNAME>/egress-guard"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["egress_guard*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The trees under tests/fixtures/ are AST inputs, not test modules — one of them is
+# deliberately unparseable, so pytest must never try to collect or import them.
+norecursedirs = ["tests/fixtures"]

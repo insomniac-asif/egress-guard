@@ -1,0 +1,351 @@
+"""Offline unit tests for the gateway choke point (egress_guard/gateway.py).
+
+Fully hermetic: injects fake detectors, no host app, no network, no model. Proves the
+classifier taxonomy, the FULL-payload leak fix, fail-closed semantics, the audit/enforce
+modes, and hash-only logging. A live end-to-end probe against a running host application
+is a separate, supervised step outside this suite.
+"""
+import hashlib
+import importlib.util
+import os
+import sys
+
+# Load the module by file path — it is pure stdlib, so this proves the gateway needs no
+# package machinery at all and keeps the test independent of any host package __init__.
+# In normal use it is imported as `from egress_guard import gateway`.
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_spec = importlib.util.spec_from_file_location(
+    "egress_gateway_bypath", os.path.join(_ROOT, "src", "egress_guard", "gateway.py"))
+eg = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = eg  # let @dataclass/typing resolve the module during exec
+_spec.loader.exec_module(eg)
+
+# An invisible-separator-wrapped sentinel the host app injects into personal context.
+# The U+2063 wrapping is load-bearing: matching is byte-exact, never normalized.
+MARK = "⁣EGRESS-GUARD-PERSONAL⁣"
+
+# Module state is reset before every test by the autouse fixture in conftest.py.
+
+
+def _recorder():
+    calls = []
+
+    def fn(prompt, **kw):
+        calls.append((prompt, kw))
+        return "HOSTED_ANSWER"
+
+    fn.calls = calls
+    return fn
+
+
+# --- positive path -------------------------------------------------------- #
+def test_verified_public_is_allowed_and_calls_provider():
+    eg.set_mode("enforce")
+    rec = _recorder()
+    env = eg.PrivacyEnvelope(eg.Classification.VERIFIED_PUBLIC, source="web_search")
+    out = eg.hosted_reply("weather in NYC tomorrow?", provider="hosted-llm", call_fn=rec, envelope=env)
+    assert out == "HOSTED_ANSWER"
+    assert len(rec.calls) == 1
+
+
+def test_verified_public_only_via_explicit_envelope_not_inference():
+    # benign-looking text with NO envelope must NOT be inferred public -> UNKNOWN
+    allowed, cls = eg.would_egress("a perfectly ordinary sentence about nothing")
+    assert cls == eg.Classification.UNKNOWN
+    # The deny below is a STRICT-policy property. The shipped default is block_personal,
+    # under which UNKNOWN deliberately flows — pin strict here so this keeps testing what
+    # it exists to test: 'public' is never INFERRED, only asserted.
+    eg.set_enforce_policy("strict")
+    eg.set_mode("enforce")
+    assert eg.would_egress("a perfectly ordinary sentence about nothing")[0] is False
+
+
+# --- THE leak fix: classify the FULL payload, not the current message ----- #
+def test_personal_history_in_payload_blocks_even_when_current_msg_is_why():
+    eg.set_mode("enforce")
+    eg.register_classifiers(personal_fn=lambda t: "divorce" in t.lower())
+    rec = _recorder()
+    payload = ("You are the assistant.\nConversation so far:\n"
+               "[user] my divorce is wrecking me\n[assistant] i'm here for you\n"
+               "user: why?")
+    allowed, cls = eg.would_egress(payload)
+    assert cls == eg.Classification.PERSONAL
+    out = eg.hosted_reply(payload, provider="hosted-llm", call_fn=rec)
+    assert out == "" and rec.calls == []
+
+
+def test_current_message_alone_would_not_flag_proving_the_old_bug():
+    # 'why?' on its own carries zero personal signal — the exact hole the gateway closes
+    eg.register_classifiers(personal_fn=lambda t: "divorce" in t.lower())
+    _, cls = eg.would_egress("why?")
+    assert cls == eg.Classification.UNKNOWN
+
+
+# --- personal signals ----------------------------------------------------- #
+def test_byte_exact_personal_mark_blocks():
+    eg.set_mode("enforce")
+    eg.register_classifiers(personal_mark=MARK)
+    rec = _recorder()
+    out = eg.hosted_reply("system prompt\n" + MARK + "\nuser text", provider="hosted-llm", call_fn=rec)
+    assert out == "" and rec.calls == []
+
+
+def test_mark_matched_without_normalization():
+    # the U+2063 separators must be matched byte-exact; a stripped variant must NOT match
+    eg.register_classifiers(personal_mark=MARK)
+    _, cls_exact = eg.would_egress("x " + MARK + " y")
+    _, cls_stripped = eg.would_egress("x EGRESS-GUARD-PERSONAL y")
+    assert cls_exact == eg.Classification.PERSONAL
+    assert cls_stripped == eg.Classification.UNKNOWN
+
+
+def test_personal_turn_vetoes_benign_text():
+    eg.set_mode("enforce")
+    eg.register_classifiers(personal_turn_get=lambda: True)
+    rec = _recorder()
+    out = eg.hosted_reply("summarize this public news article", provider="hosted-llm", call_fn=rec)
+    assert out == "" and rec.calls == []
+
+
+def test_identity_terms_flag_personal():
+    eg.set_mode("enforce")
+    # identity_terms are configured by the host app; the second entry models an opaque
+    # account ID. Matching is case-insensitive and substring-based.
+    eg.register_classifiers(identity_terms=("Riverstone", "000000000000000000"))
+    rec = _recorder()
+    out = eg.hosted_reply("what's on RIVERSTONE's calendar today", provider="hosted-llm", call_fn=rec)
+    assert out == "" and rec.calls == []
+
+
+def test_identity_term_account_id_flags_personal():
+    eg.set_mode("enforce")
+    eg.register_classifiers(identity_terms=("Riverstone", "000000000000000000"))
+    _, cls = eg.would_egress("lookup account 000000000000000000 please")
+    assert cls == eg.Classification.PERSONAL
+
+
+# --- financial ------------------------------------------------------------ #
+def test_financial_routes_local_in_enforce():
+    eg.set_mode("enforce")
+    eg.register_classifiers(financial_fn=lambda t: "equity" in t.lower() or "p&l" in t.lower())
+    rec = _recorder()
+    out = eg.hosted_reply("account equity 12,345 - combined P&L +1.0k", provider="hosted-llm", call_fn=rec)
+    assert out == "" and rec.calls == []
+    assert eg.would_egress("account equity 12,345")[1] == eg.Classification.FINANCIAL
+
+
+# --- fail-closed ---------------------------------------------------------- #
+def test_unknown_is_denied_in_enforce_under_strict_policy():
+    # UNKNOWN is denied under the STRICT policy. Under the shipped default
+    # (block_personal) UNKNOWN intentionally flows — otherwise nearly all hosted egress
+    # dies on day one, since an unmigrated codebase asserts no VERIFIED_PUBLIC envelope.
+    eg.set_enforce_policy("strict")
+    eg.set_mode("enforce")
+    rec = _recorder()
+    out = eg.hosted_reply("no detectors registered, benign text", provider="hosted-llm", call_fn=rec)
+    assert out == "" and rec.calls == []
+
+
+def test_detector_exception_fails_closed_to_personal():
+    eg.set_mode("enforce")
+
+    def boom(_t):
+        raise RuntimeError("classifier crashed")
+
+    eg.register_classifiers(personal_fn=boom)
+    rec = _recorder()
+    out = eg.hosted_reply("anything at all", provider="hosted-llm", call_fn=rec)
+    assert out == "" and rec.calls == []
+
+
+def test_personal_turn_getter_exception_fails_closed():
+    eg.set_mode("enforce")
+
+    def boom():
+        raise RuntimeError("contextvar broken")
+
+    eg.register_classifiers(personal_turn_get=boom)
+    assert eg.would_egress("x")[1] == eg.Classification.PERSONAL
+
+
+def test_financial_detector_exception_fails_closed_to_personal():
+    eg.set_mode("enforce")
+
+    def boom(_t):
+        raise RuntimeError("financial detector crashed")
+
+    eg.register_classifiers(financial_fn=boom)
+    assert eg.would_egress("x")[1] == eg.Classification.PERSONAL
+
+
+# --- refusal contract ----------------------------------------------------- #
+def test_refusal_returns_empty_string_by_default():
+    eg.set_mode("enforce")
+    eg.register_classifiers(personal_fn=lambda t: True)
+    assert eg.hosted_reply("p", provider="hosted-llm", call_fn=lambda *a, **k: "X") == ""
+
+
+def test_on_refuse_override_lets_host_pick_its_own_sentinel():
+    """'' is the least invasive default, but a host whose callers do not treat '' as
+    'provider failed' must be able to choose something else."""
+    eg.set_mode("enforce")
+    eg.register_classifiers(personal_fn=lambda t: True)
+    got = eg.hosted_reply("p", provider="hosted-llm", call_fn=lambda *a, **k: "X",
+                          on_refuse="__REFUSED__")
+    assert got == "__REFUSED__"
+
+
+# --- audit mode = zero behavior change ------------------------------------ #
+def test_audit_mode_passes_personal_through_but_logs_deny():
+    eg.set_mode("audit")
+    eg.register_classifiers(personal_fn=lambda t: True)  # everything is personal
+    rec = _recorder()
+    out = eg.hosted_reply("would-be-personal", provider="hosted-llm", call_fn=rec)
+    assert out == "HOSTED_ANSWER"          # STILL called — no behavior change
+    assert len(rec.calls) == 1
+    with open(eg.AUDIT_PATH, encoding="utf-8") as f:
+        log = f.read()
+    assert '"classification": "personal"' in log
+    assert '"decision": "allow"' in log     # audit allows; the label records the risk
+
+
+# --- audit log is hash-only ----------------------------------------------- #
+def test_audit_log_records_hash_not_content():
+    eg.set_mode("audit")
+    canary = "SECRET-CANARY-do-not-log-this-payload"
+    eg.hosted_reply(canary, provider="hosted-llm", call_fn=lambda p, **k: "ok")
+    with open(eg.AUDIT_PATH, encoding="utf-8") as f:
+        log = f.read()
+    assert canary not in log                                   # never content
+    assert hashlib.sha256(canary.encode()).hexdigest() in log  # only the hash
+    assert '"len":' in log and '"sha256":' in log
+
+
+def test_no_payload_substring_reaches_the_log_on_any_path():
+    """The hash-only property is what makes the audit log itself publishable, so prove it
+    across every entry point that writes a line — not just hosted_reply."""
+    eg.set_mode("audit")
+    canary = "CANARY-PAYLOAD-SUBSTRING-MUST-NEVER-BE-LOGGED"
+    eg.hosted_reply(canary, provider="p", call_fn=lambda p, **k: "ok")
+    eg.note_egress(canary, provider="p")
+    eg.audit_only(canary, provider="p")
+    eg.egress_ok(canary, provider="p")
+    eg.egress_ok_public(canary, provider="p")
+    with open(eg.AUDIT_PATH, encoding="utf-8") as f:
+        log = f.read()
+    assert len(log.strip().splitlines()) == 5
+    for chunk in (canary, "CANARY", "SUBSTRING"):
+        assert chunk not in log
+
+
+# --- call kwargs pass through --------------------------------------------- #
+def test_call_kwargs_forwarded_to_provider():
+    eg.set_mode("enforce")
+    env = eg.PrivacyEnvelope(eg.Classification.VERIFIED_PUBLIC, source="x")
+    rec = _recorder()
+    eg.hosted_reply("public q", provider="hosted-llm", call_fn=rec, envelope=env,
+                    model="some-chat-model", max_tokens=200)
+    assert rec.calls[0][1] == {"model": "some-chat-model", "max_tokens": 200}
+
+
+# --- note_egress (search-query preflight) --------------------------------- #
+def test_note_egress_audit_allows_and_logs():
+    eg.set_mode("audit")
+    eg.register_classifiers(personal_fn=lambda t: "divorce" in t.lower())
+    allowed, cls = eg.note_egress("the divorce query", provider="search-api", source="web_lookup")
+    assert allowed is True                          # audit never blocks
+    assert cls == eg.Classification.PERSONAL
+    with open(eg.AUDIT_PATH, encoding="utf-8") as f:
+        assert '"provider": "search-api"' in f.read()
+
+
+def test_note_egress_enforce_blocks_personal():
+    eg.set_mode("enforce")
+    eg.register_classifiers(personal_fn=lambda t: "divorce" in t.lower())
+    allowed, cls = eg.note_egress("the divorce query", provider="search-api")
+    assert allowed is False and cls == eg.Classification.PERSONAL
+
+
+def test_note_egress_enforce_allows_verified_public():
+    eg.set_mode("enforce")
+    env = eg.PrivacyEnvelope(eg.Classification.VERIFIED_PUBLIC, source="x")
+    allowed, cls = eg.note_egress("weather tomorrow", provider="search-api", envelope=env)
+    assert allowed is True and cls == eg.Classification.VERIFIED_PUBLIC
+
+
+# --- audit_only (streaming preflight — never blocks) ---------------------- #
+def test_audit_only_never_blocks_even_in_enforce():
+    eg.set_mode("enforce")
+    eg.register_classifiers(personal_fn=lambda t: True)
+    cls = eg.audit_only("personal stream payload", provider="hosted-llm", source="streaming.preflight")
+    assert cls == eg.Classification.PERSONAL         # classified as personal...
+    with open(eg.AUDIT_PATH, encoding="utf-8") as f:
+        assert '"decision": "allow"' in f.read()     # ...but logged allow (pass-through)
+
+
+def test_audit_only_never_raises_on_classifier_fault():
+    def boom(_t):
+        raise RuntimeError("classifier down")
+    eg.register_classifiers(personal_fn=boom)
+    cls = eg.audit_only("x", provider="hosted-llm")
+    assert cls == eg.Classification.PERSONAL         # fail-closed label, no exception
+
+
+# --- sticky session taint ------------------------------------------------- #
+def test_new_session_not_sticky():
+    assert eg.is_sticky("sess-1") is False
+    assert eg.is_sticky("") is False
+    assert eg.is_sticky(None) is False
+
+
+def test_mark_personal_makes_sticky():
+    eg.mark_personal("sess-1")
+    assert eg.is_sticky("sess-1") is True
+
+
+def test_why_followup_stays_sticky_after_a_few_neutral_turns():
+    # THE leak scenario: personal turn, then several benign follow-ups still route local
+    eg.mark_personal("sess-1")  # turn 1 = personal
+    for _ in range(5):          # "why?", "go on", "and?", ...
+        assert eg.is_sticky("sess-1") is True
+        eg.tick_session("sess-1", personal=False)
+    assert eg.is_sticky("sess-1") is True  # window is 8, TTL still holds
+
+
+def test_sticky_clears_after_window_and_ttl_lapse():
+    now = [1000.0]
+    eg._clock = lambda: now[0]
+    eg.mark_personal("sess-1", turns=3, ttl_s=100)
+    for _ in range(3):
+        eg.tick_session("sess-1", personal=False)   # exhaust the 3-turn window
+    now[0] = 1101.0                                  # advance past the 100s TTL
+    eg.tick_session("sess-1", personal=False)        # this tick clears it
+    assert eg.is_sticky("sess-1") is False
+
+
+def test_ttl_holds_sticky_even_after_window_exhausted():
+    now = [1000.0]
+    eg._clock = lambda: now[0]
+    eg.mark_personal("sess-1", turns=2, ttl_s=1800)
+    for _ in range(5):
+        eg.tick_session("sess-1", personal=False)   # window gone...
+    assert eg.is_sticky("sess-1") is True            # ...but TTL still holds (30 min)
+
+
+def test_personal_turn_remarks_the_session():
+    eg.mark_personal("sess-1", turns=1, ttl_s=1)
+    eg.tick_session("sess-1", personal=False)        # window -> 0
+    eg.tick_session("sess-1", personal=True)         # a new personal turn re-marks
+    assert eg.is_sticky("sess-1") is True
+
+
+def test_clear_sticky():
+    eg.mark_personal("sess-1")
+    eg.clear_sticky("sess-1")
+    assert eg.is_sticky("sess-1") is False
+
+
+def test_sessions_are_independent():
+    eg.mark_personal("sess-A")
+    assert eg.is_sticky("sess-A") is True
+    assert eg.is_sticky("sess-B") is False
