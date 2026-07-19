@@ -201,7 +201,7 @@ Read this section before adopting it.
 - **It gates calls that go through it — it is not a network-level control.** Anything that opens a raw socket, shells out to `curl`, or imports a provider SDK directly bypasses it completely. It is a discipline enforced at a chokepoint, not a firewall. If you need a hard guarantee, you need egress filtering at the network layer; this complements that, it does not replace it.
 - **The detectors are heuristics, and they are yours.** The gateway ships no built-in notion of "personal" — it is only as good as the `personal_fn` you inject. The layered fail-closed design limits the blast radius of a detector miss; it does not eliminate it.
 - **The AST guard is a linter, not a proof.** It catches the specific shape of the incident that motivated it. It does not catch dynamic dispatch, aliased imports, threads started from non-loopish functions, loop conditions like `while not stop.is_set():`, or a nested `def` inside a `with public_context():` block. The full list is in the module docstring, and it is deliberately explicit.
-- **Only exercised on CPython 3.13.** The package targets 3.9+ and is written to that language level, but the author has run the suite on a single version. A CI matrix is needed before the `>=3.9` claim should be trusted.
+- **Only exercised on CPython 3.13.** `requires-python` is pinned to `>=3.13` to match what has actually been run. The source is written to a 3.9-compatible language level, so lowering that floor is probably safe — but it needs a CI matrix before the claim is made, so it isn't made.
 
 ---
 
