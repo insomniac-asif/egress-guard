@@ -1,14 +1,25 @@
+<div align="center">
+
 # egress-guard
+
+**A policy gateway that decides whether an outbound payload may reach a hosted LLM or search provider. Stdlib only, fail-closed.**
+
+![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-DC143C)
+![Tests](https://img.shields.io/badge/tests-141-DC143C)
+![Runtime dependencies](https://img.shields.io/badge/runtime_deps-stdlib_only-DC143C)
+![License: MIT](https://img.shields.io/badge/license-MIT-DC143C)
+
+</div>
 
 LLM agents leak personal data to hosted APIs — not usually through the prompt you are looking at, but through the conversation history, memory block, or user profile that gets stapled onto it before it goes out. The leak is typically invisible, because it happens inside a background loop that never touches the request path where your privacy checks live.
 
-`egress-guard` is a policy gateway that sits at the single choke point where payloads leave for a hosted provider, classifies the **whole assembled payload** at wire time, and refuses anything that is not positively asserted public. Stdlib only, no runtime dependencies, fail-closed by construction.
+`egress-guard` sits at the single choke point where payloads leave for a hosted provider, classifies the **whole assembled payload** at wire time, and refuses anything that is not positively asserted public. No runtime dependencies, fail-closed by construction.
 
 ---
 
-## Why it exists
+## Why this exists
 
-This was written for the author's own local-first AI assistant, after a background loop was found shipping the operator's personal profile to a hosted LLM provider every fifteen minutes, for weeks.
+I wrote this for my own local-first AI assistant, after I found a background loop shipping my personal profile to a hosted LLM provider every fifteen minutes. It had been doing that for weeks.
 
 Nothing in the privacy design was broken. Personal-ness was classified from the *current user message*, which was correct as far as it went — but an always-appended "conversation so far" block was included in every outbound payload. A bare follow-up like `why?` after a personal turn therefore shipped the prior transcript to a hosted provider, even though the follow-up itself contained nothing personal. And the background loop never entered the request path at all, so the request-scoped gate simply never armed.
 
@@ -16,6 +27,54 @@ Two lessons are baked into this tool:
 
 1. **Classify the payload at the wire, not the message at the door.** By the time the request is assembled, the history is inside `prompt` — so the same detectors see it.
 2. **Runtime gating cannot see a loop that never calls it.** That one needs a static check, which is why an AST guard ships alongside the gateway.
+
+---
+
+## Threat model
+
+What this tool defends against, and where each defense lives:
+
+| Leak shape | Defense |
+|---|---|
+| Personal history/memory stapled onto a benign prompt | `classify()` runs over the full assembled payload at wire time, not the last message |
+| Background loop / cron worker egressing outside any request path | `egress-guard-scan`, a static AST guard for CI |
+| A detector that crashes, hangs, or returns garbage becoming a silent pass | Every layer is individually wrapped; faults degrade to `PERSONAL`, never to "allowed" |
+| `10.evil.com` — a hostname that *looks* like a private IP | Endpoint locality parses as an IP literal first; a lookalike hostname is remote unless allow-listed |
+| DNS rebinding during the locality check (resolve → private, connect → public) | No DNS resolution is performed, ever. Locality = literal host + explicit allowlist + `*.local` mDNS names |
+| A "local fallback" URL that is not actually local re-leaking a refused payload | `contrib/local_fallback` drops any target that does not itself pass `is_local_endpoint()` |
+| The published repo leaking the operator's own identity | Identity terms and machine names are env-supplied, never in source — and `test_publish_safety.py` pins it |
+
+**Explicitly out of scope** — read the [Limitations](#limitations) before adopting:
+
+- Anything that opens a raw socket, shells out to `curl`, or imports a provider SDK directly bypasses this completely. It is a discipline enforced at a chokepoint, not a firewall.
+- Adversarial obfuscation that defeats your injected heuristics. The gateway limits a detector miss's blast radius; it cannot detect what your detectors cannot.
+- Multi-tenant services. This was built for a single operator's machine.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    P["assembled payload<br/>(prompt + history + memory)"] --> C{"classify()<br/>7-layer ladder"}
+    C -- "PrivacyEnvelope asserts<br/>VERIFIED_PUBLIC" --> A["egress to hosted provider<br/>+ hash-only audit line"]
+    C -- "PERSONAL / FINANCIAL /<br/>TRANSCRIPT / LOCAL_ONLY" --> D["refused: '' or<br/>local-model fallback"]
+    C -- "UNKNOWN" --> POL{"enforce policy"}
+    POL -- "block_personal (default)" --> A
+    POL -- "strict" --> D
+    C -. "any detector fault ⇒ PERSONAL" .-> D
+
+    BG["background loop<br/>(never enters the request path)"] -. "invisible to runtime gating —<br/>caught statically instead" .-> S
+    S{"egress-guard-scan<br/>static AST guard, run in CI"} -- "banned call outside<br/>with public_context()" --> F["exit 1"]
+    S -- "clean" --> OK["exit 0"]
+
+    classDef box fill:#1f2328,stroke:#768390,color:#e6edf3
+    classDef deny fill:#1f2328,stroke:#DC143C,color:#e6edf3
+    class P,C,A,POL,BG,S,OK box
+    class D,F deny
+```
+
+*Enforce mode shown. Audit mode (the default) classifies and logs every payload but always passes it through — zero behavior change.*
 
 ---
 
@@ -46,7 +105,7 @@ def ask(prompt):
                            call_fn=my_provider_call, source="chat")
 
 leaky = "history:\n[user] my therapist said to journal\nuser: why?"
-print(eg.would_egress(leaky))   # (True, PERSONAL)  <- audit mode: logged, still sent
+print(eg.would_egress(leaky))   # (True, PERSONAL)  <- audit mode: classified, still allowed
 print(repr(ask(leaky)))         # '...hosted answer...'
 ```
 
@@ -82,7 +141,7 @@ A longer annotated version is in [`examples/quickstart.py`](examples/quickstart.
 
 ### Fail-closed layering
 
-Every detector layer is individually wrapped so a fault **can never fall through to "allowed"** — it degrades toward `PERSONAL`. A detector that raises, times out, or returns garbage produces a *denial* in enforce mode, not a pass. The same applies to the entry points: any internal error refuses in enforce mode and allows in audit mode, so an audit rollout can never break your app and an enforce deployment can never leak on a fault.
+Every detector layer is individually wrapped so a fault **can never fall through to "allowed"** — it degrades toward `PERSONAL`. A detector that raises, times out, or returns garbage produces a *denial* in enforce mode, not a pass. The boolean preflights (`egress_ok`, `egress_ok_public`) go further and wrap their entire body: any internal error refuses in enforce mode and allows in audit mode, so an audit rollout can never break your app and an enforce deployment can never leak on a fault.
 
 ### PrivacyEnvelope: public is asserted, never inferred
 
@@ -103,7 +162,7 @@ eg.would_egress("what is the capital of France?", envelope=env)   # (True, VERIF
 | `audit` (default) | classify, log, **pass through**. Zero behavior change — safe to enable against a live app. |
 | `enforce` | non-public payloads are refused (`''`, or reroute to a local model). |
 
-Set via `EGRESS_GUARD_MODE`, so the flip is a config change plus a restart — instantly reversible, no code edit. Audit mode exists to produce the ground-truth log you tune thresholds on *before* you start denying traffic.
+Set via `EGRESS_GUARD_MODE`, so the flip is a config change plus a restart — instantly reversible, no code edit. Audit mode exists to produce the ground-truth log you tune thresholds on *before* you start denying traffic. (`MODE` is resolved at import time; setting the env var after import does nothing — set it before, or call `set_mode()`.)
 
 Two enforce policies, via `EGRESS_GUARD_POLICY` (`EGRESS_GUARD_ENFORCE_POLICY` is accepted as an alias):
 
@@ -112,7 +171,7 @@ Two enforce policies, via `EGRESS_GUARD_POLICY` (`EGRESS_GUARD_ENFORCE_POLICY` i
 
 `block_personal` is the default for a migration reason worth stating plainly: in an existing codebase nothing asserts an envelope until call sites have been migrated, so `strict` would deny essentially all hosted egress on day one and silently turn the app local-only. `block_personal` still closes the original leak class, because `TRANSCRIPT` and `PERSONAL` are both denied and every fail-closed path degrades to `PERSONAL`.
 
-The audit log is **hash-only** — SHA-256 and length, never payload content. It also carries a `would_block` shadow field, so while running in audit you can see exactly what enforce *would* have done.
+The audit log is **hash-only** — SHA-256 and length, never payload content. It also carries a `would_block` shadow field, so while running in audit you can see exactly what enforce *would* have done. It is append-only with no rotation; rotate it externally if that matters to you.
 
 ### The AST guard
 
@@ -127,6 +186,19 @@ It walks every `.py` file, finds background entrypoints (functions whose name lo
 Exit `0` clean, `1` offenders. Unparseable files are reported explicitly rather than skipped silently — a security guard that reports a file it could not read as *clean* is a fail-open hole, which would contradict the entire thesis of the tool. `--strict` makes them fail the run.
 
 The `--banned` defaults are placeholders: **the guard finds nothing until you supply your own hosted-call names.**
+
+---
+
+## What ships
+
+| Module | Job |
+|---|---|
+| `gateway.py` | The choke point: `classify()`, the enforce policies, the hash-only audit log, `is_local_endpoint()`, and sticky session taint — a personal turn taints the session (8 turns / 30 min by default) so a later bare `why?` that drags the transcript along routes local |
+| `context.py` | The `PERSONAL_TURN` context variable and `public_context()`, the one sanctioned escape hatch |
+| `ast_guard.py` / `background_scan.py` | The static guard behind the `egress-guard-scan` console script |
+| `no_bypass.py` | A second CI scanner: freezes *where* provider hostnames may appear in a codebase, so no new file can paste a provider URL and route around the gateway |
+| `bootstrap.py` | `ensure_registered()` — minimal detectors for standalone worker processes that must not import the host app |
+| `contrib/local_fallback.py` | Answer a refused turn from a local model — after verifying the fallback target is itself local |
 
 ---
 
@@ -156,9 +228,9 @@ False        # correctly REMOTE — it is a hostname, not an IP literal
 True         # tailnet IP literal
 ```
 
-A candidate host is parsed as an IP address **first**. Only if it is a genuine IP literal is it judged by range. Anything that merely *looks* like a private address but does not parse is a hostname, and unless explicitly allow-listed it is remote.
+A candidate host is parsed as an IP address **first**. Only if it is a genuine IP literal is it judged by range. Anything that merely *looks* like a private address but does not parse is a hostname, and unless it is allow-listed (or a `*.local` mDNS name) it is remote.
 
-**No DNS resolution is performed, on purpose.** Resolving a name to decide "is this local" opens a DNS-rebinding / TOCTOU hole: the name resolves to a private address during the check, then to a public one at connect time. Locality is decided from the literal host plus an explicit allowlist, and nothing else. The consequence is worth knowing: a local model host that is not an IP literal (say `ollama.lan`) reads as remote until you add it to `EGRESS_GUARD_FLEET_HOSTS`. That is fail-closed and intended.
+**No DNS resolution is performed, on purpose.** Resolving a name to decide "is this local" opens a DNS-rebinding / TOCTOU hole: the name resolves to a private address during the check, then to a public one at connect time. Locality is decided from the literal host, an explicit allowlist, and the `*.local` mDNS suffix — nothing is ever resolved. The consequence is worth knowing: a local model host that is not an IP literal (say `ollama.lan`) reads as remote until you add it to `EGRESS_GUARD_FLEET_HOSTS`. That is fail-closed and intended.
 
 The shipped allowlist holds only universal entries (`localhost`, `host.docker.internal`, `host.wsl.internal`). Machine names are deployer-supplied via env — hard-coding someone's device names into a published allowlist is exactly the kind of leak this repo is about.
 
@@ -174,7 +246,7 @@ So `UNKNOWN` is never a positive safety signal. Under `strict` it is denied outr
 
 ## Tests
 
-**141 tests, all passing**, on stdlib + `pytest` alone — no network, no database, no host application.
+**141 tests**, on stdlib + `pytest` alone — no network, no database, no host application.
 
 ```
 tests/test_gateway.py             33
@@ -208,3 +280,11 @@ Read this section before adopting it.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+---
+
+<div align="center">
+
+Part of [Absent Born Labs](https://absentbornlabs.org) · more at [github.com/insomniac-asif](https://github.com/insomniac-asif)
+
+</div>
