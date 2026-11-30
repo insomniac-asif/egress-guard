@@ -27,10 +27,10 @@ zero third-party dependencies, and is fully unit-testable offline WITHOUT import
 the host application. Wiring the real detectors in is a separate, explicit step
 performed by the host at startup.
 
-FOOTGUN, read this: with NO detectors registered, classify() returns UNKNOWN for
-every input. Under the default "block_personal" policy UNKNOWN is allowed to flow, so
-an unconfigured gateway permits everything. Calling register_classifiers() (or using
-egress_guard.bootstrap) is not optional.
+With NO detectors registered, classify() returns UNKNOWN unless an envelope asserts
+a classification. Enforce-mode hosted calls refuse UNKNOWN regardless of policy.
+The legacy block_personal and public-data preflights remain permissive for UNKNOWN,
+so calling register_classifiers() (or using egress_guard.bootstrap) is still required.
 
 The audit log is hash-only — it never records payload content.
 """
@@ -56,17 +56,12 @@ class Classification(str, Enum):
     UNKNOWN = "unknown"                   # fail-closed default → treated as PERSONAL
 
 
-# "strict" enforce policy: ONLY this set may reach a hosted provider.
+# Hosted calls always require this set in enforce mode, regardless of ENFORCE_POLICY.
 _ALLOWED_ENFORCE = frozenset({Classification.VERIFIED_PUBLIC})
 
-# "block_personal" enforce policy (the default): deny only the positively personal
-# classes; UNKNOWN still flows.
-# WHY: in an existing codebase, nothing asserts a VERIFIED_PUBLIC envelope until the
-# call sites have been migrated, so "strict" would deny ~100% of hosted egress on day
-# one and silently turn the application local-only — a capability change most adopters
-# do not want as a first step. block_personal still closes the original leak class
-# (personal transcripts reaching a hosted provider) because TRANSCRIPT and PERSONAL are
-# both denied, and every fail-closed path degrades to PERSONAL, which is also denied.
+# Legacy "block_personal" preflights deny positively personal classes; UNKNOWN still
+# flows there to support unmigrated call sites. This does not authorize hosted_reply,
+# whose final transport boundary requires a VERIFIED_PUBLIC assertion.
 _DENIED_BLOCK_PERSONAL = frozenset({
     Classification.PERSONAL,
     Classification.FINANCIAL,
@@ -142,9 +137,9 @@ def _default_audit_path() -> str:
 
 MODE: str = _env_mode()               # "audit" | "enforce" (flip via EGRESS_GUARD_MODE)
 
-# Which enforce RULE applies once MODE=enforce. "block_personal" (the default) denies
-# only _DENIED_BLOCK_PERSONAL; "strict" allows only _ALLOWED_ENFORCE. Env-overridable
-# so the stricter posture can be adopted later without a code change.
+# Which enforce RULE applies to legacy text preflights once MODE=enforce.
+# "block_personal" denies _DENIED_BLOCK_PERSONAL; "strict" allows _ALLOWED_ENFORCE.
+# hosted_reply and its would_egress helper always require _ALLOWED_ENFORCE.
 ENFORCE_POLICY: str = _env_policy()
 
 # NOTE: the audit log is append-only with no rotation and no size cap. On a busy agent
@@ -190,17 +185,16 @@ def detectors_registered() -> bool:
 
 def _warn_if_unconfigured() -> None:
     """Emit exactly one warning if an egress entry point is used with no detectors
-    registered. WHY: silence here is the worst outcome — an unconfigured gateway looks
-    like it is protecting you while classifying everything UNKNOWN, which the default
-    policy lets through. Fired from the entry points, not from classify(), so pure
-    classification unit tests stay quiet."""
+    registered. Legacy preflights can allow UNKNOWN, so missing configuration must be
+    visible even though hosted_reply refuses it in enforce mode. Fired from the entry
+    points, not from classify(), so pure classification unit tests stay quiet."""
     global _warned_no_detectors
     if _warned_no_detectors or detectors_registered():
         return
     _warned_no_detectors = True
     warnings.warn(
         "egress_guard: no classifiers registered — classify() will return UNKNOWN for "
-        "all input, which the default 'block_personal' policy allows through. Call "
+        "unlabelled input. Enforce-mode hosted calls require VERIFIED_PUBLIC. Call "
         "egress_guard.register_classifiers(...) at startup.",
         stacklevel=3,
     )
@@ -298,8 +292,10 @@ def classify(text: str, *, envelope: PrivacyEnvelope | None = None) -> Classific
 
 def _would_block(cls: Classification, policy: str = "strict") -> bool:
     """What ENFORCE would do to this classification, independent of the current MODE.
-    `policy` is the CALL SITE's lane: "public" (background research/search — block only
-    personal) vs "strict" (hosted LLM/text — governed by ENFORCE_POLICY)."""
+    `policy` is the CALL SITE's lane: "hosted" requires VERIFIED_PUBLIC, "public"
+    blocks personal/financial, and "strict" honors the legacy ENFORCE_POLICY."""
+    if policy == "hosted":
+        return cls not in _ALLOWED_ENFORCE
     if policy == "public":
         return cls in (Classification.PERSONAL, Classification.FINANCIAL)
     if ENFORCE_POLICY == "strict":
@@ -307,11 +303,11 @@ def _would_block(cls: Classification, policy: str = "strict") -> bool:
     return cls in _DENIED_BLOCK_PERSONAL
 
 
-def _is_allowed(cls: Classification) -> bool:
+def _is_allowed(cls: Classification, policy: str = "strict") -> bool:
     """Enforce-mode gate. Audit mode allows everything (logs only)."""
     if MODE == "audit":
         return True
-    return not _would_block(cls, "strict")
+    return not _would_block(cls, policy)
 
 
 def _audit(provider: str, cls: Classification, allowed: bool, payload: str,
@@ -328,8 +324,8 @@ def _audit(provider: str, cls: Classification, allowed: bool, payload: str,
             # Shadow-enforce signal: what enforce mode WOULD do, logged even in audit
             # mode so the accumulated log shows exactly what the flip will block.
             # MUST match the policy the CALL SITE actually uses, else the flip decision is
-            # made on bad data: strict lanes (hosted_reply/note_egress/egress_ok) allow only
-            # VERIFIED_PUBLIC; public-data lanes (egress_ok_public) block only PERSONAL/FINANCIAL.
+            # made on bad data: hosted_reply requires VERIFIED_PUBLIC; legacy text lanes
+            # honor ENFORCE_POLICY; public-data lanes block only PERSONAL/FINANCIAL.
             "would_block": _would_block(cls, policy),
             "policy": policy,
             "enforce_policy": ENFORCE_POLICY,
@@ -366,23 +362,24 @@ def hosted_reply(prompt: str, *, provider: str, call_fn: Callable[..., str],
     """
     _warn_if_unconfigured()
     cls = classify(prompt, envelope=envelope)
-    allowed = _is_allowed(cls)
+    allowed = _is_allowed(cls, "hosted")
     src = source or provider
     if not allowed:
-        _audit(provider, cls, False, prompt, src)
+        _audit(provider, cls, False, prompt, src, policy="hosted")
         return on_refuse
     t0 = time.time()
     try:
         out = call_fn(prompt, **call_kwargs)
     finally:
-        _audit(provider, cls, True, prompt, src, latency_ms=(time.time() - t0) * 1000.0)
+        _audit(provider, cls, True, prompt, src, latency_ms=(time.time() - t0) * 1000.0,
+               policy="hosted")
     return out if isinstance(out, str) else ("" if out is None else str(out))
 
 
 def would_egress(prompt: str, *, envelope: PrivacyEnvelope | None = None) -> tuple[bool, Classification]:
-    """Read-only helper for tests/tools: (allowed?, classification) without calling out."""
+    """Read-only hosted_reply preflight: (allowed?, classification) without calling out."""
     cls = classify(prompt, envelope=envelope)
-    return _is_allowed(cls), cls
+    return _is_allowed(cls, "hosted"), cls
 
 
 def _fleet_hostnames() -> frozenset[str]:

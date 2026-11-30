@@ -8,6 +8,7 @@ is a separate, supervised step outside this suite.
 import asyncio
 import hashlib
 import importlib.util
+import json
 import os
 import sys
 
@@ -66,10 +67,7 @@ def test_verified_public_only_via_explicit_envelope_not_inference():
     # benign-looking text with NO envelope must NOT be inferred public -> UNKNOWN
     allowed, cls = eg.would_egress("a perfectly ordinary sentence about nothing")
     assert cls == eg.Classification.UNKNOWN
-    # The deny below is a STRICT-policy property. The shipped default is block_personal,
-    # under which UNKNOWN deliberately flows — pin strict here so this keeps testing what
-    # it exists to test: 'public' is never INFERRED, only asserted.
-    eg.set_enforce_policy("strict")
+    # Hosted egress requires a public assertion even under the default policy.
     eg.set_mode("enforce")
     assert eg.would_egress("a perfectly ordinary sentence about nothing")[0] is False
 
@@ -150,9 +148,7 @@ def test_financial_routes_local_in_enforce():
 
 # --- fail-closed ---------------------------------------------------------- #
 def test_unknown_is_denied_in_enforce_under_strict_policy():
-    # UNKNOWN is denied under the STRICT policy. Under the shipped default
-    # (block_personal) UNKNOWN intentionally flows — otherwise nearly all hosted egress
-    # dies on day one, since an unmigrated codebase asserts no VERIFIED_PUBLIC envelope.
+    # An unconfigured gateway must also refuse UNKNOWN at the hosted boundary.
     eg.set_enforce_policy("strict")
     eg.set_mode("enforce")
     rec = _recorder()
@@ -162,35 +158,42 @@ def test_unknown_is_denied_in_enforce_under_strict_policy():
 
 @pytest.mark.parametrize("classification", [None, eg.Classification.UNKNOWN],
                          ids=["missing-envelope", "unknown-envelope"])
-@pytest.mark.parametrize("setting, policy, allowed", [
-    pytest.param("strict", "strict", False, id="strict"),
-    pytest.param("block_personal", "block_personal", True, id="block-personal"),
-    pytest.param(None, "block_personal", True, id="missing-policy"),
-    pytest.param("unsupported", "block_personal", True, id="unknown-policy"),
+@pytest.mark.parametrize("setting, policy", [
+    pytest.param("strict", "strict", id="strict"),
+    pytest.param("block_personal", "block_personal", id="block-personal"),
+    pytest.param(None, "block_personal", id="missing-policy"),
+    pytest.param("unsupported", "block_personal", id="unknown-policy"),
 ])
-def test_unclassified_payload_obeys_resolved_policy(monkeypatch, classification,
-                                                  setting, policy, allowed):
+def test_unclassified_payload_cannot_reach_hosted_transport(monkeypatch, classification,
+                                                         setting, policy):
     if setting is not None:
         monkeypatch.setenv("EGRESS_GUARD_POLICY", setting)
     eg.set_enforce_policy(eg._env_policy())
     eg.set_mode("enforce")
-    eg.register_classifiers(personal_fn=lambda _: False, financial_fn=lambda _: False)
+    eg.register_classifiers(personal_fn=lambda text: "private-canary" in text,
+                            financial_fn=lambda _: False)
     assert eg.get_enforce_policy() == policy
     envelope = (None if classification is None
                 else eg.PrivacyEnvelope(classification, source="synthetic"))
     payload = "synthetic unclassified payload"
     rec = _recorder()
 
-    assert eg.would_egress(payload, envelope=envelope) == (allowed, eg.Classification.UNKNOWN)
     out = eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec, envelope=envelope)
-    assert out == ("HOSTED_ANSWER" if allowed else "")
-    assert rec.calls == ([(payload, {})] if allowed else [])
+    assert out == "" and rec.calls == []
+    assert eg.would_egress(payload, envelope=envelope) == (False, eg.Classification.UNKNOWN)
+    assert eg.hosted_reply("private-canary", provider="fake-hosted", call_fn=rec) == ""
+    assert rec.calls == []
 
-    # A positive public assertion must still reach the same fake transport in strict mode.
+    # A positive public assertion must still reach the same fake transport in every policy.
     public = eg.PrivacyEnvelope(eg.Classification.VERIFIED_PUBLIC, source="synthetic")
     assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec,
                            envelope=public) == "HOSTED_ANSWER"
-    assert rec.calls == [(payload, {})] * (2 if allowed else 1)
+    assert rec.calls == [(payload, {})]
+    with open(eg.AUDIT_PATH, encoding="utf-8") as f:
+        records = [json.loads(line) for line in f]
+    assert [r["classification"] for r in records] == ["unknown", "personal", "verified_public"]
+    assert [r["decision"] for r in records] == ["deny", "deny", "allow"]
+    assert [r["would_block"] for r in records] == [True, True, False]
 
 
 def test_detector_exception_fails_closed_to_personal():
@@ -233,20 +236,24 @@ def test_nested_contexts_restore_privacy_and_refuse_personal(privacy_context):
     eg.register_classifiers(personal_turn_get=privacy_context.is_personal_turn,
                             personal_fn=lambda text: "private-canary" in text)
     payload = "synthetic public weather query"
+    public = eg.PrivacyEnvelope(eg.Classification.VERIFIED_PUBLIC, source="synthetic")
     rec = _recorder()
 
     with privacy_context.background_privacy():
         assert eg.would_egress(payload) == (False, eg.Classification.PERSONAL)
         assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
         with privacy_context.public_context():
-            assert eg.would_egress(payload) == (True, eg.Classification.UNKNOWN)
-            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == "HOSTED_ANSWER"
+            assert eg.would_egress(payload) == (False, eg.Classification.UNKNOWN)
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec,
+                                   envelope=public) == "HOSTED_ANSWER"
             assert eg.hosted_reply("private-canary", provider="fake-hosted", call_fn=rec) == ""
             with privacy_context.background_privacy():
                 assert eg.would_egress(payload) == (False, eg.Classification.PERSONAL)
                 assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
             assert privacy_context.is_personal_turn() is False
-            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == "HOSTED_ANSWER"
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec,
+                                   envelope=public) == "HOSTED_ANSWER"
         assert eg.would_egress(payload) == (False, eg.Classification.PERSONAL)
         assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
     assert privacy_context.is_personal_turn() is False
@@ -258,6 +265,7 @@ def test_context_cleanup_survives_transport_and_task_exceptions(privacy_context)
     eg.set_enforce_policy("block_personal")
     eg.register_classifiers(personal_turn_get=privacy_context.is_personal_turn)
     payload = "synthetic public weather query"
+    public = eg.PrivacyEnvelope(eg.Classification.VERIFIED_PUBLIC, source="synthetic")
     attempts = []
     rec = _recorder()
 
@@ -270,14 +278,17 @@ def test_context_cleanup_survives_transport_and_task_exceptions(privacy_context)
             with pytest.raises(RuntimeError, match="synthetic transport failure"):
                 with privacy_context.public_context():
                     with privacy_context.public_context():
-                        eg.hosted_reply(payload, provider="fake-hosted", call_fn=boom)
+                        eg.hosted_reply(payload, provider="fake-hosted", call_fn=boom,
+                                        envelope=public)
             assert privacy_context.is_personal_turn() is True
             assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
             assert rec.calls == []
             raise RuntimeError("synthetic task failure")
     assert privacy_context.is_personal_turn() is False
     assert attempts == [payload]
-    assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == "HOSTED_ANSWER"
+    assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
+    assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec,
+                           envelope=public) == "HOSTED_ANSWER"
     assert rec.calls == [(payload, {})]
 
 
@@ -286,6 +297,7 @@ def test_child_task_inherits_privacy_without_clearing_parent(privacy_context):
     eg.set_enforce_policy("block_personal")
     eg.register_classifiers(personal_turn_get=privacy_context.is_personal_turn)
     payload = "synthetic public weather query"
+    public = eg.PrivacyEnvelope(eg.Classification.VERIFIED_PUBLIC, source="synthetic")
     rec = _recorder()
 
     async def child():
@@ -293,7 +305,9 @@ def test_child_task_inherits_privacy_without_clearing_parent(privacy_context):
         assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
         with privacy_context.public_context():
             await asyncio.sleep(0)
-            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == "HOSTED_ANSWER"
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec,
+                                   envelope=public) == "HOSTED_ANSWER"
         assert privacy_context.is_personal_turn() is True
 
     async def parent():
@@ -304,6 +318,44 @@ def test_child_task_inherits_privacy_without_clearing_parent(privacy_context):
             assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
             await task
             assert privacy_context.is_personal_turn() is True
+
+    asyncio.run(parent())
+    assert privacy_context.is_personal_turn() is False
+    assert rec.calls == [(payload, {})]
+
+
+def test_child_created_in_public_context_cannot_egress_after_parent_exits(privacy_context):
+    eg.set_mode("enforce")
+    eg.set_enforce_policy("block_personal")
+    eg.register_classifiers(personal_turn_get=privacy_context.is_personal_turn,
+                            personal_fn=lambda text: "private-canary" in text)
+    payload = "synthetic unclassified child payload"
+    public = eg.PrivacyEnvelope(eg.Classification.VERIFIED_PUBLIC, source="synthetic")
+    rec = _recorder()
+
+    async def parent():
+        release = asyncio.Event()
+
+        async def child():
+            await release.wait()
+            # ContextVars copy the parent's opt-out when this task is created.
+            # That copied flag must never authorize an unclassified hosted call.
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
+            assert eg.would_egress(payload)[0] is False
+            assert eg.hosted_reply("private-canary", provider="fake-hosted", call_fn=rec) == ""
+            assert rec.calls == []
+            with privacy_context.public_context():
+                assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec,
+                                       envelope=public) == "HOSTED_ANSWER"
+
+        with privacy_context.background_privacy():
+            with privacy_context.public_context():
+                task = asyncio.create_task(child())
+            assert privacy_context.is_personal_turn() is True
+            release.set()
+            await task
+            assert privacy_context.is_personal_turn() is True
+        assert privacy_context.is_personal_turn() is False
 
     asyncio.run(parent())
     assert privacy_context.is_personal_turn() is False
@@ -339,6 +391,23 @@ def test_audit_mode_passes_personal_through_but_logs_deny():
         log = f.read()
     assert '"classification": "personal"' in log
     assert '"decision": "allow"' in log     # audit allows; the label records the risk
+
+
+def test_audit_unknown_passes_but_records_hosted_refusal():
+    eg.set_mode("audit")
+    eg.set_enforce_policy("block_personal")
+    eg.register_classifiers(personal_fn=lambda _: False, financial_fn=lambda _: False)
+    payload = "synthetic unclassified payload"
+    rec = _recorder()
+
+    assert eg.would_egress(payload) == (True, eg.Classification.UNKNOWN)
+    assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == "HOSTED_ANSWER"
+    assert rec.calls == [(payload, {})]
+    with open(eg.AUDIT_PATH, encoding="utf-8") as f:
+        record = json.loads(f.read())
+    assert record["classification"] == "unknown"
+    assert record["decision"] == "allow"
+    assert record["would_block"] is True
 
 
 # --- audit log is hash-only ----------------------------------------------- #
