@@ -14,8 +14,8 @@ import sys
 
 import pytest
 
-# Load the module by file path — it is pure stdlib, so this proves the gateway needs no
-# package machinery at all and keeps the test independent of any host package __init__.
+# Load the module by file path before importing the package — it is pure stdlib, so
+# this proves the gateway needs no package machinery or host package __init__.
 # In normal use it is imported as `from egress_guard import gateway`.
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location(
@@ -23,6 +23,10 @@ _spec = importlib.util.spec_from_file_location(
 eg = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = eg  # let @dataclass/typing resolve the module during exec
 _spec.loader.exec_module(eg)
+
+# Also exercise the entry points exported by the package, as real callers use them.
+import egress_guard as public_api
+from egress_guard import gateway as package_gateway
 
 # An invisible-separator-wrapped sentinel the host app injects into personal context.
 # The U+2063 wrapping is load-bearing: matching is byte-exact, never normalized.
@@ -196,6 +200,67 @@ def test_unclassified_payload_cannot_reach_hosted_transport(monkeypatch, classif
     assert [r["would_block"] for r in records] == [True, True, False]
 
 
+@pytest.mark.parametrize("classification", [None, public_api.Classification.UNKNOWN],
+                         ids=["missing-envelope", "unknown-envelope"])
+@pytest.mark.parametrize("setting, policy", [
+    pytest.param("strict", "strict", id="strict"),
+    pytest.param("block_personal", "block_personal", id="block-personal"),
+    pytest.param(None, "block_personal", id="missing-policy"),
+    pytest.param("unsupported", "block_personal", id="unknown-policy"),
+])
+def test_exported_egress_ok_requires_public_before_hosted_transport(monkeypatch, classification,
+                                                                  setting, policy):
+    if setting is not None:
+        monkeypatch.setenv("EGRESS_GUARD_POLICY", setting)
+    public_api.set_enforce_policy(package_gateway._env_policy())
+    public_api.set_mode("enforce")
+    public_api.register_classifiers(personal_fn=lambda text: "private-canary" in text,
+                                    financial_fn=lambda _: False)
+    assert public_api.get_enforce_policy() == policy
+    envelope = (None if classification is None
+                else public_api.PrivacyEnvelope(classification, source="synthetic"))
+    payload = "synthetic unclassified payload"
+    rec = _recorder()
+
+    if public_api.egress_ok(payload, provider="fake-hosted", envelope=envelope):
+        rec(payload)
+    assert rec.calls == []
+    if public_api.egress_ok("private-canary", provider="fake-hosted"):
+        rec("private-canary")
+    assert rec.calls == []
+
+    public = public_api.PrivacyEnvelope(public_api.Classification.VERIFIED_PUBLIC,
+                                        source="synthetic")
+    if public_api.egress_ok(payload, provider="fake-hosted", envelope=public):
+        rec(payload)
+    assert rec.calls == [(payload, {})]
+    with open(public_api.get_audit_path(), encoding="utf-8") as f:
+        records = [json.loads(line) for line in f]
+    assert [r["classification"] for r in records] == ["unknown", "personal", "verified_public"]
+    assert [r["decision"] for r in records] == ["deny", "deny", "allow"]
+    assert [r["would_block"] for r in records] == [True, True, False]
+    assert [r["policy"] for r in records] == ["hosted"] * 3
+
+
+@pytest.mark.parametrize("policy", ["strict", "block_personal"])
+def test_exported_public_preflight_keeps_unknown_queries_allowed(policy):
+    public_api.set_mode("enforce")
+    public_api.set_enforce_policy(policy)
+    public_api.register_classifiers(personal_fn=lambda text: "private-canary" in text,
+                                    financial_fn=lambda _: False)
+    rec = _recorder()
+    for payload in ("synthetic public weather query", "private-canary"):
+        if public_api.egress_ok_public(payload, provider="fake-search"):
+            rec(payload)
+    assert rec.calls == [("synthetic public weather query", {})]
+    with open(public_api.get_audit_path(), encoding="utf-8") as f:
+        records = [json.loads(line) for line in f]
+    assert [r["classification"] for r in records] == ["unknown", "personal"]
+    assert [r["decision"] for r in records] == ["allow", "deny"]
+    assert [r["would_block"] for r in records] == [False, True]
+    assert [r["policy"] for r in records] == ["public"] * 2
+
+
 def test_detector_exception_fails_closed_to_personal():
     eg.set_mode("enforce")
 
@@ -342,6 +407,8 @@ def test_child_created_in_public_context_cannot_egress_after_parent_exits(privac
             # That copied flag must never authorize an unclassified hosted call.
             assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
             assert eg.would_egress(payload)[0] is False
+            if eg.egress_ok(payload, provider="fake-hosted"):
+                rec(payload)
             assert eg.hosted_reply("private-canary", provider="fake-hosted", call_fn=rec) == ""
             assert rec.calls == []
             with privacy_context.public_context():
@@ -408,6 +475,24 @@ def test_audit_unknown_passes_but_records_hosted_refusal():
     assert record["classification"] == "unknown"
     assert record["decision"] == "allow"
     assert record["would_block"] is True
+
+
+def test_exported_egress_ok_audit_unknown_records_hosted_refusal():
+    public_api.set_mode("audit")
+    public_api.set_enforce_policy("block_personal")
+    public_api.register_classifiers(personal_fn=lambda _: False, financial_fn=lambda _: False)
+    payload = "synthetic unclassified payload"
+    rec = _recorder()
+
+    if public_api.egress_ok(payload, provider="fake-hosted"):
+        rec(payload)
+    assert rec.calls == [(payload, {})]
+    with open(public_api.get_audit_path(), encoding="utf-8") as f:
+        record = json.loads(f.read())
+    assert record["classification"] == "unknown"
+    assert record["decision"] == "allow"
+    assert record["would_block"] is True
+    assert record["policy"] == "hosted"
 
 
 # --- audit log is hash-only ----------------------------------------------- #

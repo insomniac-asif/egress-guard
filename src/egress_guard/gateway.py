@@ -29,7 +29,7 @@ performed by the host at startup.
 
 With NO detectors registered, classify() returns UNKNOWN unless an envelope asserts
 a classification. Enforce-mode hosted calls refuse UNKNOWN regardless of policy.
-The legacy block_personal and public-data preflights remain permissive for UNKNOWN,
+The legacy decide/note_egress and public-data preflights can still permit UNKNOWN,
 so calling register_classifiers() (or using egress_guard.bootstrap) is still required.
 
 The audit log is hash-only — it never records payload content.
@@ -60,8 +60,8 @@ class Classification(str, Enum):
 _ALLOWED_ENFORCE = frozenset({Classification.VERIFIED_PUBLIC})
 
 # Legacy "block_personal" preflights deny positively personal classes; UNKNOWN still
-# flows there to support unmigrated call sites. This does not authorize hosted_reply,
-# whose final transport boundary requires a VERIFIED_PUBLIC assertion.
+# flows there to support unmigrated call sites. This does not authorize hosted_reply
+# or text through egress_ok, which require a VERIFIED_PUBLIC assertion.
 _DENIED_BLOCK_PERSONAL = frozenset({
     Classification.PERSONAL,
     Classification.FINANCIAL,
@@ -137,9 +137,9 @@ def _default_audit_path() -> str:
 
 MODE: str = _env_mode()               # "audit" | "enforce" (flip via EGRESS_GUARD_MODE)
 
-# Which enforce RULE applies to legacy text preflights once MODE=enforce.
+# Which enforce RULE applies to decide/note_egress once MODE=enforce.
 # "block_personal" denies _DENIED_BLOCK_PERSONAL; "strict" allows _ALLOWED_ENFORCE.
-# hosted_reply and its would_egress helper always require _ALLOWED_ENFORCE.
+# hosted_reply, would_egress and text through egress_ok require _ALLOWED_ENFORCE.
 ENFORCE_POLICY: str = _env_policy()
 
 # NOTE: the audit log is append-only with no rotation and no size cap. On a busy agent
@@ -324,8 +324,8 @@ def _audit(provider: str, cls: Classification, allowed: bool, payload: str,
             # Shadow-enforce signal: what enforce mode WOULD do, logged even in audit
             # mode so the accumulated log shows exactly what the flip will block.
             # MUST match the policy the CALL SITE actually uses, else the flip decision is
-            # made on bad data: hosted_reply requires VERIFIED_PUBLIC; legacy text lanes
-            # honor ENFORCE_POLICY; public-data lanes block only PERSONAL/FINANCIAL.
+            # made on bad data: hosted_reply and egress_ok text require VERIFIED_PUBLIC;
+            # legacy lanes honor ENFORCE_POLICY; public-data blocks PERSONAL/FINANCIAL.
             "would_block": _would_block(cls, policy),
             "policy": policy,
             "enforce_policy": ENFORCE_POLICY,
@@ -453,6 +453,8 @@ def egress_ok(text: str | None = None, *, provider: str, source: str = "",
     written either way). Designed to be impossible to misuse: one bool, honored inline.
 
       kind="text"   -> classify the actual outbound payload content (LLM / search text).
+                       Enforce requires an explicit VERIFIED_PUBLIC assertion. Use
+                       egress_ok_public for public discovery / search queries.
       kind="binary" -> audio/image have no text to classify, so classify by ENDPOINT
                        LOCALITY: a non-local endpoint => PERSONAL (the operator's voice
                        and photos) => denied in enforce; a local model endpoint =>
@@ -474,8 +476,9 @@ def egress_ok(text: str | None = None, *, provider: str, source: str = "",
             allowed = _is_allowed(Classification.PERSONAL)
             _audit(provider, Classification.PERSONAL, allowed, ep or "", source or provider)
             return allowed
-        allowed, cls = decide(text or "", envelope=envelope)
-        _audit(provider, cls, allowed, text or "", source or provider)
+        _, cls = decide(text or "", envelope=envelope)
+        allowed = _is_allowed(cls, "hosted")
+        _audit(provider, cls, allowed, text or "", source or provider, policy="hosted")
         return allowed
     except Exception:
         return MODE != "enforce"
