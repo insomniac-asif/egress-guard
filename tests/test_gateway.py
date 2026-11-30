@@ -5,10 +5,13 @@ classifier taxonomy, the FULL-payload leak fix, fail-closed semantics, the audit
 modes, and hash-only logging. A live end-to-end probe against a running host application
 is a separate, supervised step outside this suite.
 """
+import asyncio
 import hashlib
 import importlib.util
 import os
 import sys
+
+import pytest
 
 # Load the module by file path — it is pure stdlib, so this proves the gateway needs no
 # package machinery at all and keeps the test independent of any host package __init__.
@@ -36,6 +39,17 @@ def _recorder():
 
     fn.calls = calls
     return fn
+
+
+@pytest.fixture
+def privacy_context():
+    from egress_guard import context
+
+    token = context.PERSONAL_TURN.set(False)
+    try:
+        yield context
+    finally:
+        context.PERSONAL_TURN.reset(token)
 
 
 # --- positive path -------------------------------------------------------- #
@@ -146,6 +160,39 @@ def test_unknown_is_denied_in_enforce_under_strict_policy():
     assert out == "" and rec.calls == []
 
 
+@pytest.mark.parametrize("classification", [None, eg.Classification.UNKNOWN],
+                         ids=["missing-envelope", "unknown-envelope"])
+@pytest.mark.parametrize("setting, policy, allowed", [
+    pytest.param("strict", "strict", False, id="strict"),
+    pytest.param("block_personal", "block_personal", True, id="block-personal"),
+    pytest.param(None, "block_personal", True, id="missing-policy"),
+    pytest.param("unsupported", "block_personal", True, id="unknown-policy"),
+])
+def test_unclassified_payload_obeys_resolved_policy(monkeypatch, classification,
+                                                  setting, policy, allowed):
+    if setting is not None:
+        monkeypatch.setenv("EGRESS_GUARD_POLICY", setting)
+    eg.set_enforce_policy(eg._env_policy())
+    eg.set_mode("enforce")
+    eg.register_classifiers(personal_fn=lambda _: False, financial_fn=lambda _: False)
+    assert eg.get_enforce_policy() == policy
+    envelope = (None if classification is None
+                else eg.PrivacyEnvelope(classification, source="synthetic"))
+    payload = "synthetic unclassified payload"
+    rec = _recorder()
+
+    assert eg.would_egress(payload, envelope=envelope) == (allowed, eg.Classification.UNKNOWN)
+    out = eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec, envelope=envelope)
+    assert out == ("HOSTED_ANSWER" if allowed else "")
+    assert rec.calls == ([(payload, {})] if allowed else [])
+
+    # A positive public assertion must still reach the same fake transport in strict mode.
+    public = eg.PrivacyEnvelope(eg.Classification.VERIFIED_PUBLIC, source="synthetic")
+    assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec,
+                           envelope=public) == "HOSTED_ANSWER"
+    assert rec.calls == [(payload, {})] * (2 if allowed else 1)
+
+
 def test_detector_exception_fails_closed_to_personal():
     eg.set_mode("enforce")
 
@@ -176,6 +223,91 @@ def test_financial_detector_exception_fails_closed_to_personal():
 
     eg.register_classifiers(financial_fn=boom)
     assert eg.would_egress("x")[1] == eg.Classification.PERSONAL
+
+
+# --- nested request/background context ------------------------------------ #
+def test_nested_contexts_restore_privacy_and_refuse_personal(privacy_context):
+    eg.set_mode("enforce")
+    # public_context clears the turn flag; it does not assert VERIFIED_PUBLIC.
+    eg.set_enforce_policy("block_personal")
+    eg.register_classifiers(personal_turn_get=privacy_context.is_personal_turn,
+                            personal_fn=lambda text: "private-canary" in text)
+    payload = "synthetic public weather query"
+    rec = _recorder()
+
+    with privacy_context.background_privacy():
+        assert eg.would_egress(payload) == (False, eg.Classification.PERSONAL)
+        assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
+        with privacy_context.public_context():
+            assert eg.would_egress(payload) == (True, eg.Classification.UNKNOWN)
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == "HOSTED_ANSWER"
+            assert eg.hosted_reply("private-canary", provider="fake-hosted", call_fn=rec) == ""
+            with privacy_context.background_privacy():
+                assert eg.would_egress(payload) == (False, eg.Classification.PERSONAL)
+                assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
+            assert privacy_context.is_personal_turn() is False
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == "HOSTED_ANSWER"
+        assert eg.would_egress(payload) == (False, eg.Classification.PERSONAL)
+        assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
+    assert privacy_context.is_personal_turn() is False
+    assert rec.calls == [(payload, {}), (payload, {})]
+
+
+def test_context_cleanup_survives_transport_and_task_exceptions(privacy_context):
+    eg.set_mode("enforce")
+    eg.set_enforce_policy("block_personal")
+    eg.register_classifiers(personal_turn_get=privacy_context.is_personal_turn)
+    payload = "synthetic public weather query"
+    attempts = []
+    rec = _recorder()
+
+    def boom(prompt):
+        attempts.append(prompt)
+        raise RuntimeError("synthetic transport failure")
+
+    with pytest.raises(RuntimeError, match="synthetic task failure"):
+        with privacy_context.background_privacy():
+            with pytest.raises(RuntimeError, match="synthetic transport failure"):
+                with privacy_context.public_context():
+                    with privacy_context.public_context():
+                        eg.hosted_reply(payload, provider="fake-hosted", call_fn=boom)
+            assert privacy_context.is_personal_turn() is True
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
+            assert rec.calls == []
+            raise RuntimeError("synthetic task failure")
+    assert privacy_context.is_personal_turn() is False
+    assert attempts == [payload]
+    assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == "HOSTED_ANSWER"
+    assert rec.calls == [(payload, {})]
+
+
+def test_child_task_inherits_privacy_without_clearing_parent(privacy_context):
+    eg.set_mode("enforce")
+    eg.set_enforce_policy("block_personal")
+    eg.register_classifiers(personal_turn_get=privacy_context.is_personal_turn)
+    payload = "synthetic public weather query"
+    rec = _recorder()
+
+    async def child():
+        assert privacy_context.is_personal_turn() is True
+        assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
+        with privacy_context.public_context():
+            await asyncio.sleep(0)
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == "HOSTED_ANSWER"
+        assert privacy_context.is_personal_turn() is True
+
+    async def parent():
+        with privacy_context.background_privacy():
+            task = asyncio.create_task(child())
+            await asyncio.sleep(0)  # child has opted out in its own context
+            assert privacy_context.is_personal_turn() is True
+            assert eg.hosted_reply(payload, provider="fake-hosted", call_fn=rec) == ""
+            await task
+            assert privacy_context.is_personal_turn() is True
+
+    asyncio.run(parent())
+    assert privacy_context.is_personal_turn() is False
+    assert rec.calls == [(payload, {})]
 
 
 # --- refusal contract ----------------------------------------------------- #
