@@ -511,8 +511,12 @@ def note_egress(text: str, *, provider: str, source: str = "",
     (there is no call_fn to wrap) — e.g. a web-search helper's outbound query.
     Classifies + appends the same hash-only audit line, and returns
     (allowed, classification). In audit mode `allowed` is always True (proceed
-    unchanged); in enforce mode a non-VERIFIED_PUBLIC payload returns
-    allowed=False so the caller can refuse via its own ''-on-failure path."""
+    unchanged). In enforce mode this legacy preflight follows ENFORCE_POLICY:
+    "block_personal" denies PERSONAL, FINANCIAL, TRANSCRIPT and LOCAL_ONLY but
+    permits UNKNOWN; "strict" allows only VERIFIED_PUBLIC. The caller must honor
+    allowed=False via its own ''-on-failure path. Unlike this preflight,
+    hosted_reply, would_egress and text through egress_ok require VERIFIED_PUBLIC
+    under both enforce policies."""
     _warn_if_unconfigured()
     cls = classify(text, envelope=envelope)
     allowed = _is_allowed(cls)
