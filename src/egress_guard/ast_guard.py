@@ -357,6 +357,9 @@ def scan_tree(root: str, config: GuardConfig | None = None) -> ScanResult:
     config = config or GuardConfig()
     result = ScanResult()
 
+    if not os.path.exists(root):
+        return ScanResult(parse_failures=(ParseFailure(root, "no such path"),))
+
     if os.path.isfile(root):
         return scan_file(root, config)
 
