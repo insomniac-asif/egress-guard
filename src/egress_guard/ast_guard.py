@@ -356,6 +356,7 @@ def scan_tree(root: str, config: GuardConfig | None = None) -> ScanResult:
     """Recursively scan every .py file under `root`. `root` may also be a single file."""
     config = config or GuardConfig()
     result = ScanResult()
+    walk_failures: list[ParseFailure] = []
 
     if not os.path.exists(root):
         return ScanResult(parse_failures=(ParseFailure(root, "no such path"),))
@@ -363,13 +364,20 @@ def scan_tree(root: str, config: GuardConfig | None = None) -> ScanResult:
     if os.path.isfile(root):
         return scan_file(root, config)
 
-    for dirpath, dirnames, filenames in os.walk(root):
+    def record_walk_failure(exc: OSError) -> None:
+        path = exc.filename if isinstance(exc.filename, str) else root
+        reason = exc.strerror if isinstance(exc.strerror, str) else "unknown error"
+        walk_failures.append(
+            ParseFailure(path, "unreadable directory: %s" % reason)
+        )
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=record_walk_failure):
         # In-place mutation is what prunes the walk; a new list would not.
         dirnames[:] = [d for d in dirnames if d not in config.skip_dirs]
         for filename in sorted(filenames):
             if filename.endswith(".py"):
                 result = result.merge(scan_file(os.path.join(dirpath, filename), config))
-    return result
+    return result.merge(ScanResult(parse_failures=tuple(walk_failures)))
 
 
 # ----------------------------------------------------------------------------- report
