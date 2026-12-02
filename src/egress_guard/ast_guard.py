@@ -51,11 +51,7 @@ function without an explicit public-context wrapper. It does NOT catch:
   loopish;
 * loop conditions other than ``while True:`` / ``while 1:`` -- e.g.
   ``while not stop_event.is_set():`` or ``async for _ in ticker():``. Those are
-  covered only if the enclosing function's *name* matches a loop hint;
-* a nested ``def`` written inside a ``with public_context():`` block. Its body is
-  treated as public even though it actually executes later, outside the block.
-  ``public_context`` is dynamically scoped at runtime, so a purely lexical scan
-  cannot resolve this either way; wrap the individual call instead of the ``def``.
+  covered only if the enclosing function's *name* matches a loop hint.
 
 Unparseable files are reported explicitly rather than skipped silently -- a security
 guard that reports a file it could not read as CLEAN is a fail-open hole, which would
@@ -249,11 +245,24 @@ def _walk_fn(fn: ast.AST, path: str, config: GuardConfig) -> list[Offender]:
     held as visitor state, so it applies to exactly the `with` body and nothing after
     it. A boolean attribute on an ast.NodeVisitor would leak the elevated flag to
     every sibling statement following the block.
+
+    Nested callable bodies start outside public context and need their own wrapper.
+    Definition expressions retain the enclosing context.
     """
     out: list[Offender] = []
     fn_name = getattr(fn, "name", "<lambda>")
 
     def visit(node: ast.AST, in_public: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            # Only the body is deferred; defaults and decorators keep their context.
+            for field, value in ast.iter_fields(node):
+                child_public = False if field == "body" else in_public
+                children = value if isinstance(value, list) else [value]
+                for child in children:
+                    if isinstance(child, ast.AST):
+                        visit(child, child_public)
+            return
+
         if isinstance(node, (ast.With, ast.AsyncWith)):
             opens_public = any(
                 isinstance(item.context_expr, ast.Call)
