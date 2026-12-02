@@ -216,11 +216,16 @@ def _is_loopish(fn: ast.AST, hints: Sequence[str]) -> bool:
 
     Two independent signals, either sufficient: the function's NAME matches a loop
     hint, or its body contains an unconditional `while True:` / `while 1:`.
+    Loops inside nested functions, classes or lambdas belong to a separate scope.
     """
     name = (getattr(fn, "name", "") or "").lower()
     if any(hint in name for hint in hints):
         return True
-    for node in ast.walk(fn):
+    pending = list(ast.iter_child_nodes(fn))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
         if isinstance(node, ast.While) and isinstance(node.test, ast.Constant):
             value = node.test.value
             # `while True:` and `while 1:` are the same loop. Compare by value, but
@@ -228,6 +233,7 @@ def _is_loopish(fn: ast.AST, hints: Sequence[str]) -> bool:
             # a deliberate infinite loop idiom.
             if value is True or (isinstance(value, int) and value == 1):
                 return True
+        pending.extend(ast.iter_child_nodes(node))
     return False
 
 
